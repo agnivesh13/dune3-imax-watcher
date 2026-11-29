@@ -30,38 +30,62 @@ def _handle_stop(*_):
     log.info("Stop requested, finishing current cycle...")
 
 
-def run_cycle(cfg: Config, notifier: Notifier, state: State) -> list[Finding]:
+def run_cycle(cfg: Config, notifier: Notifier, state: State, sources: list) -> list[Finding]:
+    """Check every source that is due. Each source has its own interval, and a
+    blocked source backs off (15 -> 30 -> 60 min) instead of hammering the site."""
     findings: list[Finding] = []
-    problems: list[str] = []
-    for source in build_sources(cfg):
+    health = state.data.setdefault("health", {})
+    now = time.time()
+    for source in sources:
+        h = health.setdefault(source.name, {"next_run": 0, "failures": 0, "failing_since": 0, "warned": False})
+        if now < h["next_run"]:
+            log.info("[%s] next check in %d min", source.name, (h["next_run"] - now) / 60)
+            continue
+        interval = cfg.source_interval(source.name)
         try:
             findings.extend(source.check())
-        except BlockedError as exc:
-            problems.append(f"{source.name}: blocked ({exc})")
-            log.warning("[%s] blocked: %s", source.name, exc)
-        except LayoutChangedError as exc:
-            problems.append(f"{source.name}: page layout changed ({exc})")
-            log.error("[%s] %s", source.name, exc)
         except Exception as exc:
-            problems.append(f"{source.name}: {exc}")
-            log.exception("[%s] check failed: %s", source.name, exc)
+            _record_failure(cfg, notifier, source.name, h, exc, sources)
+            continue
+        if h["warned"]:
+            notifier.send(f"Dune watcher: {source.name} is working again",
+                          f"{source.name} checks are succeeding again.")
+        h.update(failures=0, failing_since=0, warned=False,
+                 next_run=now + interval - cfg.check_interval_seconds / 2)
+    state.save()
 
-    _handle_problems(cfg, notifier, state, problems)
     for finding in findings:
         _maybe_alert(cfg, notifier, state, finding)
     return findings
 
 
-def _handle_problems(cfg: Config, notifier: Notifier, state: State, problems: list[str]) -> None:
-    streak = state.data.get("blocked_streak", 0) + 1 if problems else 0
-    state.data["blocked_streak"] = streak
-    state.save()
-    if problems and streak == cfg.blocked_alert_after:
+def _record_failure(cfg: Config, notifier: Notifier, name: str, h: dict, exc: Exception, sources: list) -> None:
+    if isinstance(exc, BlockedError):
+        kind = "blocked by the site's bot protection"
+        log.warning("[%s] blocked: %s", name, exc)
+    elif isinstance(exc, LayoutChangedError):
+        kind = f"page layout changed ({exc})"
+        log.error("[%s] %s", name, exc)
+    else:
+        kind = f"error: {exc}"
+        log.exception("[%s] check failed: %s", name, exc)
+
+    now = time.time()
+    h["failures"] += 1
+    h["failing_since"] = h["failing_since"] or now
+    backoff = min(cfg.source_interval(name) * 2 ** (h["failures"] - 1), cfg.max_backoff_seconds)
+    h["next_run"] = now + backoff
+    log.info("[%s] backing off for %d min", name, backoff / 60)
+
+    if not h["warned"] and now - h["failing_since"] >= cfg.trouble_after_minutes * 60:
+        others = [s.name for s in sources if s.name != name]
         notifier.send(
-            "Dune watcher is having trouble",
-            f"{streak} checks in a row had problems:\n" + "\n".join(problems)
-            + "\n\nIt keeps retrying, but check the sites manually for now.",
+            f"Dune watcher: {name} is failing",
+            f"{name} has been failing for {cfg.trouble_after_minutes // 60}h+ ({kind}). "
+            f"Still checking: {', '.join(others) or 'nothing else'}. "
+            f"It keeps retrying; check {name} manually meanwhile.",
         )
+        h["warned"] = True
 
 
 def _maybe_alert(cfg: Config, notifier: Notifier, state: State, f: Finding) -> None:
@@ -110,6 +134,7 @@ def main() -> int:
         notifier.send("Dune watcher test", "Notifications are working.", urgent=True)
         return 0
 
+    sources = build_sources(cfg)  # built once so sources can cache lookups
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
     log.info("Watching for Dune: Part Three at %s (channels: %s)",
@@ -118,7 +143,7 @@ def main() -> int:
     while not _stop:
         started = time.time()
         try:
-            found = run_cycle(cfg, notifier, state)
+            found = run_cycle(cfg, notifier, state, sources)
             log.info("Cycle done in %.0fs: %s", time.time() - started,
                      ", ".join(f"{f.source}:{f.level}" for f in found) or "nothing yet")
         except Exception:

@@ -180,12 +180,20 @@ class BookMyShowSource:
 
     name = "BookMyShow"
 
+    EVENT_CACHE_SECONDS = 6 * 3600
+
     def __init__(self, cfg: Config, http: Http):
         self.cfg = cfg
         self.http = http
+        self._event: tuple[str, str] | None = None
+        self._event_at = 0.0
 
     def check(self) -> list[Finding]:
-        event = self._discover()
+        # The movie's event code doesn't change; re-discover only every few hours.
+        if not self._event or time.time() - self._event_at > self.EVENT_CACHE_SECONDS:
+            self._event = self._discover()
+            self._event_at = time.time()
+        event = self._event
         if not event:
             log.info("[%s] movie not listed for %s yet", self.name, self.cfg.city)
             return []

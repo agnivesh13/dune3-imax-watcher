@@ -60,7 +60,9 @@ class Config:
     request_delay_seconds: float = 1.5
     imax_reminder_minutes: int = 60
     heartbeat_hours: int = 24
-    blocked_alert_after: int = 6
+    bms_interval_seconds: int = 900
+    max_backoff_seconds: int = 3600
+    trouble_after_minutes: int = 120
 
     enable_bookmyshow: bool = True
     bms_region_code: str = "hyd"
@@ -81,6 +83,10 @@ class Config:
     email_to: list[str] = field(default_factory=list)
 
     data_dir: str = "/data"
+
+    def source_interval(self, name: str) -> int:
+        """BookMyShow rate-limits harder than District, so it is checked less often."""
+        return self.bms_interval_seconds if name == "BookMyShow" else self.check_interval_seconds
 
     @property
     def bms_explore_url(self) -> str:
@@ -107,7 +113,9 @@ class Config:
             request_delay_seconds=_env_float("REQUEST_DELAY_SECONDS", 1.5),
             imax_reminder_minutes=_env_int("IMAX_REMINDER_MINUTES", 60),
             heartbeat_hours=_env_int("HEARTBEAT_HOURS", 24),
-            blocked_alert_after=_env_int("BLOCKED_ALERT_AFTER", 6),
+            bms_interval_seconds=_env_int("BMS_INTERVAL_SECONDS", 900),
+            max_backoff_seconds=_env_int("MAX_BACKOFF_SECONDS", 3600),
+            trouble_after_minutes=_env_int("TROUBLE_AFTER_MINUTES", 120),
             enable_bookmyshow=_env_bool("ENABLE_BOOKMYSHOW", True),
             bms_region_code=_env("BMS_REGION_CODE", BMS_REGION_CODES.get(city, city[:4])),
             bms_event=_env("BMS_EVENT"),
