@@ -1,0 +1,9 @@
+services:
+  dune3-watcher:
+    build: .
+    container_name: dune3-watcher
+    env_file: .env
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    shm_size: "1gb"   # Chromium needs more than Docker's 64MB default
