@@ -1,7 +1,9 @@
-"""Push notifications: Telegram, ntfy and Discord. Every channel is optional."""
+"""Notifications: Telegram, ntfy, Discord and email (SMTP). Every channel is optional."""
 from __future__ import annotations
 
 import logging
+import smtplib
+from email.message import EmailMessage
 
 import requests
 
@@ -21,6 +23,8 @@ class Notifier:
             self.channels.append(("ntfy", self._ntfy))
         if cfg.discord_webhook_url:
             self.channels.append(("discord", self._discord))
+        if cfg.smtp_host and cfg.smtp_user and cfg.smtp_password and cfg.email_to:
+            self.channels.append(("email", self._email))
         if not self.channels:
             log.warning("No notification channel configured; alerts will only be logged.")
 
@@ -68,3 +72,22 @@ class Notifier:
             self.cfg.discord_webhook_url, json={"content": content[:1900]}, timeout=TIMEOUT
         )
         resp.raise_for_status()
+
+    def _email(self, title: str, message: str, url: str, urgent: bool) -> None:
+        msg = EmailMessage()
+        msg["Subject"] = f"{'[URGENT] ' if urgent else ''}{title}"
+        msg["From"] = self.cfg.email_from
+        msg["To"] = ", ".join(self.cfg.email_to)
+        if urgent:
+            msg["X-Priority"] = "1"
+            msg["Importance"] = "high"
+        msg.set_content(f"{message}\n\n{url}".strip())
+        port = self.cfg.smtp_port
+        if port == 465:
+            server = smtplib.SMTP_SSL(self.cfg.smtp_host, port, timeout=TIMEOUT)
+        else:
+            server = smtplib.SMTP(self.cfg.smtp_host, port, timeout=TIMEOUT)
+            server.starttls()
+        with server:
+            server.login(self.cfg.smtp_user, self.cfg.smtp_password)
+            server.send_message(msg)

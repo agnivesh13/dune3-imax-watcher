@@ -1,1 +1,1 @@
-"""Watches booking sites for Dune: Part Three IMAX tickets in Hyderabad."""
+"""Watches BookMyShow and District for Dune: Part Three shows at AMB Victory Cinemas, Hyderabad."""

@@ -9,24 +9,17 @@ import sys
 import time
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
-
 from .config import Config
 from .notifier import Notifier
-from .sources import BOOKING_OPEN, IMAX, LISTED, BlockedError, Finding, build_sources
+from .sources import HEADS_UP, TARGET, BlockedError, Finding, LayoutChangedError, build_sources
 from .state import State
 
 log = logging.getLogger("dune3_watcher")
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
-TITLES = {
-    LISTED: "Dune: Part Three is listed",
-    BOOKING_OPEN: "Dune: Part Three booking is OPEN",
-    IMAX: "DUNE PART THREE IMAX TICKETS ARE LIVE",
-}
+def _title(cfg: Config, level: str) -> str:
+    if level == TARGET:
+        return f"DUNE: PART THREE TICKETS LIVE AT {cfg.venue_label.upper()}"
+    return f"Heads-up: {cfg.venue_label} booking is close"
 
 _stop = False
 
@@ -39,56 +32,53 @@ def _handle_stop(*_):
 
 def run_cycle(cfg: Config, notifier: Notifier, state: State) -> list[Finding]:
     findings: list[Finding] = []
-    blocked = False
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=cfg.headless,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
-        ctx = browser.new_context(
-            user_agent=USER_AGENT,
-            locale="en-IN",
-            timezone_id="Asia/Kolkata",
-            viewport={"width": 1366, "height": 900},
-        )
-        ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-        for source in build_sources(cfg):
-            try:
-                findings.extend(source.check(ctx))
-            except BlockedError as exc:
-                blocked = True
-                log.warning("[%s] blocked: %s", source.name, exc)
-            except Exception as exc:
-                log.exception("[%s] check failed: %s", source.name, exc)
-        browser.close()
+    problems: list[str] = []
+    for source in build_sources(cfg):
+        try:
+            findings.extend(source.check())
+        except BlockedError as exc:
+            problems.append(f"{source.name}: blocked ({exc})")
+            log.warning("[%s] blocked: %s", source.name, exc)
+        except LayoutChangedError as exc:
+            problems.append(f"{source.name}: page layout changed ({exc})")
+            log.error("[%s] %s", source.name, exc)
+        except Exception as exc:
+            problems.append(f"{source.name}: {exc}")
+            log.exception("[%s] check failed: %s", source.name, exc)
 
-    _handle_blocked(cfg, notifier, state, blocked)
+    _handle_problems(cfg, notifier, state, problems)
     for finding in findings:
         _maybe_alert(cfg, notifier, state, finding)
     return findings
 
 
-def _handle_blocked(cfg: Config, notifier: Notifier, state: State, blocked: bool) -> None:
-    streak = state.data.get("blocked_streak", 0) + 1 if blocked else 0
+def _handle_problems(cfg: Config, notifier: Notifier, state: State, problems: list[str]) -> None:
+    streak = state.data.get("blocked_streak", 0) + 1 if problems else 0
     state.data["blocked_streak"] = streak
     state.save()
-    if blocked and streak == cfg.blocked_alert_after:
+    if problems and streak == cfg.blocked_alert_after:
         notifier.send(
-            "Dune watcher is being blocked",
-            f"The booking site has shown a bot-check page {streak} checks in a row. "
-            "The watcher keeps trying, but check manually for now.",
+            "Dune watcher is having trouble",
+            f"{streak} checks in a row had problems:\n" + "\n".join(problems)
+            + "\n\nIt keeps retrying, but check the sites manually for now.",
         )
 
 
 def _maybe_alert(cfg: Config, notifier: Notifier, state: State, f: Finding) -> None:
     last = state.last_alert(f.key)
-    if last:
-        # Only IMAX alerts repeat (as reminders); everything else fires once.
-        if f.level != IMAX or cfg.imax_reminder_minutes <= 0:
+    seen = set(state.data.setdefault("signatures", {}).get(f.key, []))
+    new_items = set(f.signature) - seen
+    if last and not new_items:
+        # Only target alerts repeat (as reminders); heads-ups fire once.
+        if f.level != TARGET or cfg.imax_reminder_minutes <= 0:
             return
         if time.time() - last < cfg.imax_reminder_minutes * 60:
             return
-    notifier.send(f"{TITLES[f.level]} ({f.source})", f.detail, f.url, urgent=f.level == IMAX)
+    title = _title(cfg, f.level)
+    if last and new_items:
+        title = f"NEW: {title}"
+    notifier.send(f"{title} ({f.source})", f.detail, f.url, urgent=f.level == TARGET)
+    state.data["signatures"][f.key] = sorted(seen | set(f.signature))
     state.mark_alert(f.key)
 
 
@@ -97,7 +87,7 @@ def _heartbeat(cfg: Config, notifier: Notifier, state: State) -> None:
     if cfg.heartbeat_hours <= 0:
         return
     if time.time() - state.data.get("last_heartbeat", 0) >= cfg.heartbeat_hours * 3600:
-        notifier.send("Dune watcher is alive", f"Still checking {cfg.city.title()} for IMAX shows.")
+        notifier.send("Dune watcher is alive", f"Still checking BookMyShow and District for {cfg.venue_label}.")
         state.data["last_heartbeat"] = time.time()
         state.save()
 
@@ -122,7 +112,8 @@ def main() -> int:
 
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
-    log.info("Watching for Dune: Part Three IMAX shows in %s", cfg.city.title())
+    log.info("Watching for Dune: Part Three at %s (channels: %s)",
+             cfg.venue_label, ", ".join(n for n, _ in notifier.channels) or "none")
 
     while not _stop:
         started = time.time()
